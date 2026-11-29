@@ -3646,11 +3646,81 @@ def load_teorico_real() -> list:
         if not db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='cmv_teorico_real'").fetchone()[0]:
             return []
         rows = db.execute(
-            "SELECT u.slug, t.contagem_ini, t.contagem_fim, t.payload FROM cmv_teorico_real t "
+            "SELECT u.slug, t.contagem_ini, t.contagem_fim, t.payload, t.unidade_id FROM cmv_teorico_real t "
             "JOIN unidades u ON u.id=t.unidade_id ORDER BY t.contagem_fim DESC, u.nome").fetchall()
     finally:
         db.close()
-    return [{"slug": s, "ini": i, "fim": f, "r": json.loads(p)} for s, i, f, p in rows]
+    return [{"slug": s, "ini": i, "fim": f, "r": json.loads(p), "uid": u} for s, i, f, p, u in rows]
+
+
+def _tr_semana(x):
+    """Segunda-feira da semana de um resultado semanal (agrupa contagens de domingo/terça)."""
+    d = datetime.strptime(x["ini"], "%Y-%m-%d").date()
+    return (d - timedelta(days=d.weekday())).isoformat()
+
+
+def _tr_com_real(x):
+    """CMV real da semana calculado na hora, com o mesmo método das outras abas."""
+    r = json.loads(json.dumps(x["r"]))
+    sem = r["semana"]
+    c = calcular_cmv_semana(x["uid"], r["vendas_ini"], r["vendas_fim"], sem["ei_data"], sem["ef_data"])
+    fat = r["faturamento"]["liquido_pdv"]
+    if c["ei"] > 0 and c["ef"] > 0 and fat:
+        pct = 100 * c["cmv_valor"] / fat
+        soma = r["barra"]["soma_segmentos_pp"]
+        gap = pct - soma
+        r["real"] = {"cmv_rs": c["cmv_valor"], "pct": pct, "fonte": "cálculo semanal do relatório"}
+        r["barra"].update(gap_pp=gap, gap_rs=gap * fat / 100, excesso=gap < 0, escala_pp=max(pct, soma))
+        for seg in r["segmentos"]:
+            seg["pct_do_real"] = 100 * seg["pp_barra"] / pct if pct else None
+    return dict(x, r=r)
+
+
+def _tr_evolucao(linhas):
+    """Tabela semana a semana e acumulado, mais o gráfico do gap."""
+    ordem = ["IAN", "IAS", "IAC"]
+    unidades = [u for u in ordem if any(x["r"]["unidade"] == u for x in linhas)]
+    semanas = sorted({_tr_semana(x) for x in linhas}, reverse=True)
+    mapa = {(_tr_semana(x), x["r"]["unidade"]): x["r"] for x in linhas}
+    tabela, pontos = [], []
+    for s in semanas:
+        ln = {"Semana de": datetime.strptime(s, "%Y-%m-%d").strftime("%d/%m/%Y")}
+        for u in unidades:
+            r = mapa.get((s, u))
+            real = (r or {}).get("real")
+            teo = r["barra"]["soma_segmentos_pp"] if r else None
+            gap = r["barra"]["gap_pp"] if r else None
+            ln[f"{u} real"] = _tr_pct(real["pct"]) if real else "n/d"
+            ln[f"{u} teórico"] = _tr_pct(teo)
+            ln[f"{u} gap"] = _tr_pp(gap) if gap is not None else "n/d"
+            if gap is not None:
+                pontos.append({"Semana": s, "Unidade": u, "Gap (p.p.)": round(gap, 2)})
+        tabela.append(ln)
+    acum = {"Semana de": "Acumulado"}
+    for u in unidades:
+        rs = [x["r"] for x in linhas if x["r"]["unidade"] == u and x["r"].get("real")]
+        fat = sum(r["faturamento"]["liquido_pdv"] for r in rs)
+        if not fat:
+            acum.update({f"{u} real": "n/d", f"{u} teórico": "n/d", f"{u} gap": "n/d"})
+            continue
+        real = 100 * sum(r["real"]["cmv_rs"] for r in rs) / fat
+        teo = sum(r["barra"]["soma_segmentos_pp"] * r["faturamento"]["liquido_pdv"] for r in rs) / fat
+        acum.update({f"{u} real": _tr_pct(real), f"{u} teórico": _tr_pct(teo), f"{u} gap": _tr_pp(real - teo)})
+    st.markdown("**Semana a semana — real × teórico**")
+    st.dataframe(pd.DataFrame(tabela + [acum]), use_container_width=True, hide_index=True)
+    st.caption("Teórico desta tabela = teórico cheio + cancelamentos com desperdício (o mesmo usado no gap). "
+               "O CMV real é recalculado a cada abertura com as contagens e compras do banco.")
+    if pontos:
+        df = pd.DataFrame(pontos).sort_values("Semana")
+        df["Semana"] = pd.to_datetime(df["Semana"]).dt.strftime("%d/%m")
+        fig = px.bar(df, x="Semana", y="Gap (p.p.)", color="Unidade", barmode="group",
+                     category_orders={"Unidade": ordem},
+                     color_discrete_map={"IAN": "#56B4E9", "IAS": "#E69F00", "IAC": "#009E73"})
+        fig.update_layout(height=280, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor="rgba(0,0,0,0)",
+                          plot_bgcolor="rgba(0,0,0,0)", font_color=VI_BRANCO, xaxis_type="category")
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption("Gap acima de zero: consumo real maior que o teórico. Abaixo de zero: teórico maior que o real — "
+                   "conferir contagem, lançamento de compra ou ficha técnica.")
 
 
 def _tr_barra(r, escala):
@@ -3692,25 +3762,39 @@ def _tr_barra(r, escala):
 
 secao("🧮 CMV Teórico × Real")
 
-_tr_linhas = load_teorico_real()
+_tr_todas = load_teorico_real()
+_tr_tem_semanal = any(x["r"].get("tipo") == "semanal" for x in _tr_todas)
+_tr_visao = st.radio("Visão", ["Semanal", "Mensal"], index=0 if _tr_tem_semanal else 1,
+                     horizontal=True, key="tr_visao")
+_tr_linhas = [x for x in _tr_todas if (x["r"].get("tipo") == "semanal") == (_tr_visao == "Semanal")]
+if _tr_visao == "Semanal":
+    _tr_linhas = [_tr_com_real(x) for x in _tr_linhas]
 if not _tr_linhas:
-    st.info("Ainda não há resultado calculado. O cálculo roda localmente (precisa do Atlas e do Cantucci OS): "
-            "`python -I scripts_analise/gerar_cmv_teorico_real.py --ini AAAA-MM-DD --fim AAAA-MM-DD` "
-            "e depois publicar o banco.")
+    st.info("Ainda não há resultado calculado para esta visão. O cálculo roda localmente (precisa do Atlas e do "
+            "Cantucci OS): `python -I scripts_analise/gerar_cmv_teorico_real.py --semanal` e depois publicar o banco.")
 else:
-    _tr_periodos = sorted({(x["ini"], x["fim"]) for x in _tr_linhas}, key=lambda p: p[1], reverse=True)
-    _tr_rot = {p: f"{_tr_data(p[0])} → {_tr_data(p[1])}  (vendas {_tr_data(p[0])}–"
-                  f"{(datetime.strptime(p[1], '%Y-%m-%d') - timedelta(days=1)).strftime('%d/%m')})" for p in _tr_periodos}
+    if _tr_visao == "Semanal":
+        _tr_evolucao(_tr_linhas)
+        _tr_chave = _tr_semana
+        _tr_periodos = sorted({_tr_semana(x) for x in _tr_linhas}, reverse=True)
+        _tr_rot = {p: "Semana de " + datetime.strptime(p, "%Y-%m-%d").strftime("%d/%m/%Y") for p in _tr_periodos}
+    else:
+        _tr_chave = lambda x: (x["ini"], x["fim"])
+        _tr_periodos = sorted({(x["ini"], x["fim"]) for x in _tr_linhas}, key=lambda p: p[1], reverse=True)
+        _tr_rot = {p: f"{_tr_data(p[0])} → {_tr_data(p[1])}  (vendas {_tr_data(p[0])}–"
+                      f"{(datetime.strptime(p[1], '%Y-%m-%d') - timedelta(days=1)).strftime('%d/%m')})" for p in _tr_periodos}
     _c1, _c2 = st.columns([3, 1])
     with _c1:
-        _tr_sel = st.selectbox("Período (entre duas contagens)", _tr_periodos, format_func=lambda p: _tr_rot[p], key="tr_periodo")
+        _tr_sel = st.selectbox("Semana (detalhe)" if _tr_visao == "Semanal" else "Período (entre duas contagens)",
+                               _tr_periodos, format_func=lambda p: _tr_rot[p], key=f"tr_periodo_{_tr_visao}")
     with _c2:
         st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
         if st.button("🔄 Recarregar", key="tr_reload", help="Relê o banco. Para RECALCULAR com dados novos, rode o script local e publique o banco."):
             load_teorico_real.clear()
             st.rerun()
 
-    _tr_do_periodo = [x for x in _tr_linhas if (x["ini"], x["fim"]) == _tr_sel]
+    _tr_do_periodo = [x for x in _tr_linhas if _tr_chave(x) == _tr_sel]
+    _tr_arq = _tr_sel if _tr_visao == "Semanal" else f"{_tr_sel[0]}_{_tr_sel[1]}"
     _tr_do_periodo.sort(key=lambda x: ["IAN", "IAS", "IAC"].index(_TR_SLUG_CODE.get(x["slug"], "IAC")))
     _tr_escala = max(max(x["r"]["barra"]["soma_segmentos_pp"], (x["r"].get("real") or {}).get("pct") or 0)
                      for x in _tr_do_periodo) * 1.04
@@ -3720,6 +3804,7 @@ else:
         r = x["r"]; b = r["barra"]; t = r["teorico"]; real = r.get("real")
         chip = '<span class="tr-chip">BAIXA CONFIANÇA</span>' if r["baixa_confianca"] else ""
         cab = (f'<div class="tr-head"><span class="tr-un">{r["unidade"]}</span>'
+               f'<span class="tr-m">Vendas <b>{_tr_data(r["vendas_ini"])}–{_tr_data(r["vendas_fim"])}</b></span>'
                f'<span class="tr-m">Faturamento <b>{_tr_brl(r["faturamento"]["liquido_pdv"])}</b></span>'
                f'<span class="tr-m">Cobertura de ficha <b>{_tr_pct(r["cobertura_pct"])}</b></span>{chip}'
                f'<span class="tr-m">Teórico cheio <b>{_tr_pct(t["cheio_pct"])}</b></span>'
@@ -3762,7 +3847,7 @@ else:
         _tr_df = _tr_df.loc[:, ~_tr_df.columns.duplicated()]
         st.dataframe(_tr_df, use_container_width=True, hide_index=True)
         st.download_button("⬇️ Baixar Excel", df_to_excel_bytes(_tr_df, sheet_name="Teorico_x_Real"),
-                           file_name=f"teorico_x_real_{_tr_u}_{_tr_sel[0]}_{_tr_sel[1]}_{_tr_s}.xlsx",
+                           file_name=f"teorico_x_real_{_tr_u}_{_tr_arq}_{_tr_s}.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=f"tr_xlsx_{_tr_u}_{_tr_s}")
     else:
         st.info("Sem itens neste segmento.")

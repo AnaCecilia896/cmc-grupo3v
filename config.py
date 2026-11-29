@@ -41,7 +41,7 @@ CANTUCCI_LOJAS = {
     "aguas-claras": "cantucci_ac",
     "asa-sul":      "cantucci_as",
     "spq-norte":    "superquadra",
-    "mane":         ["Superquadra Mané", "Véi Chico Mané"],
+    "mane":         ["Superquadra Mané", "Véi Chico Mané", "Cantucci Mané"],
     # koji: API retorna 0 para todas as datas
 }
 # Usar faturamento_servico (inclui taxa de serviço) — campo correto para CMV/CMC

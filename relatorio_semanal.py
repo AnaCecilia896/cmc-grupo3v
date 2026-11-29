@@ -19,6 +19,9 @@ import subprocess
 from config import DB_FILE
 from janelas import fim_vivo as _fim_vivo, fat_janela as _fat_janela, compras_janela as _compras_janela
 from classificar import classificar as _classificar_codigo, CATS_OPERACIONAIS
+from valorizacao_estoque import (
+    PrecosEstoque, valor_estoque as _valor_estoque, EXCLUIR_OPERACIONAL_DO_ESTOQUE,
+)
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 STATUS_FILE = os.path.join(_DIR, "ultima_atualizacao.json")
@@ -63,7 +66,7 @@ LOJA_POR_SLUG = {
     "aguas-claras": "cantucci_ac",
     "asa-sul":      "cantucci_as",
     "spq-norte":    "superquadra",
-    "mane":         ["Superquadra Mané", "Véi Chico Mané"],  # duas unidades somadas
+    "mane":         ["Superquadra Mané", "Véi Chico Mané", "Cantucci Mané"],  # três lojas somadas
     # koji: sem dados na API
 }
 
@@ -708,30 +711,11 @@ def load_estoque_por_semana(uid: int, datas_inicio: tuple) -> dict:
     """
     Retorna {data_inicio: valor_estoque} para cada data em datas_inicio.
     Usa a contagem do Atlas (tipo semanal/inventario_mensal) exatamente nessa data.
-    Valor = SUM(quantidade * custo_medio), onde custo_medio vem das compras da unidade.
-    Se não houver contagem na data, retorna 0.0.
+    Preço: ver valorizacao_estoque.py. Se não houver contagem na data, retorna 0.0.
     """
     db = conn()
-    custo = pd.read_sql(
-        "SELECT insumo_id, SUM(valor_total) / NULLIF(SUM(quantidade), 0) AS cm "
-        "FROM compras WHERE unidade_id=? AND valor_total > 0 AND quantidade > 0 "
-        "GROUP BY insumo_id",
-        db, params=[uid]
-    )
-    resultado = {}
-    for data in datas_inicio:
-        contagem = pd.read_sql(
-            "SELECT insumo_id, quantidade FROM contagens WHERE unidade_id=? AND data=?",
-            db, params=[uid, data]
-        )
-        if contagem.empty:
-            resultado[data] = 0.0
-            continue
-        contagem["insumo_id"] = pd.to_numeric(contagem["insumo_id"], errors="coerce").astype("Int64")
-        custo["insumo_id"]    = pd.to_numeric(custo["insumo_id"],    errors="coerce").astype("Int64")
-        merged = contagem.merge(custo, on="insumo_id", how="left")
-        merged["cm"] = merged["cm"].fillna(0)
-        resultado[data] = float((merged["quantidade"] * merged["cm"]).sum())
+    precos = PrecosEstoque(db, uid)
+    resultado = {data: _valor_estoque(db, uid, data, precos) for data in datas_inicio}
     db.close()
     return resultado
 
@@ -1212,22 +1196,17 @@ def load_estoque_atual(uid, data_contagem: str = None):
         return pd.DataFrame(), data_ef
 
     df = pd.read_sql("""
-        SELECT ct.insumo_id, ct.sku_item_id, i.nome, ct.quantidade,
-               COALESCE(p.cm, 0) AS custo_medio,
-               ct.quantidade * COALESCE(p.cm, 0) AS valor_estoque
+        SELECT ct.insumo_id, ct.sku_item_id, i.nome, ct.quantidade
         FROM contagens ct
         JOIN insumos i ON i.id = ct.insumo_id
-        LEFT JOIN (
-            SELECT insumo_id,
-                   SUM(valor_total) / NULLIF(SUM(quantidade), 0) AS cm
-            FROM compras
-            WHERE unidade_id=? AND valor_total > 0 AND quantidade > 0
-            GROUP BY insumo_id
-        ) p ON p.insumo_id = ct.insumo_id
         WHERE ct.unidade_id=? AND ct.data=?
           AND ct.quantidade > 0
-        ORDER BY valor_estoque DESC
-    """, db, params=[uid, uid, data_ef])
+    """, db, params=[uid, data_ef])
+    precos = PrecosEstoque(db, uid)
+    df["custo_medio"] = [precos.preco(i, k) for i, k in zip(df["insumo_id"], df["sku_item_id"])]
+    df["custo_medio"] = df["custo_medio"].astype(float)
+    df["valor_estoque"] = df["quantidade"].astype(float) * df["custo_medio"]
+    df = df.sort_values("valor_estoque", ascending=False).reset_index(drop=True)
 
     # Consumo médio diário por insumo (últimos 30 dias de compras como proxy)
     consumo_df = pd.read_sql("""
@@ -1259,9 +1238,13 @@ def load_estoque_atual(uid, data_contagem: str = None):
         "WHERE unidade_id=? AND (secao IS NOT NULL OR sku_codigo IS NOT NULL) GROUP BY insumo_id",
         db2, params=[uid]
     )
+    cod_df = pd.read_sql("SELECT sku_item_id, full_code FROM sku_codigos", db2)
     db2.close()
     sec_df["insumo_id"] = pd.to_numeric(sec_df["insumo_id"], errors="coerce").astype("Int64")
     df = df.merge(sec_df, on="insumo_id", how="left")
+    # O código do próprio item contado vale mais que o código achado pelo insumo_id
+    _cod_sku = dict(zip(cod_df["sku_item_id"], cod_df["full_code"]))
+    df["sku_codigo"] = df["sku_item_id"].map(_cod_sku).fillna(df["sku_codigo"])
     df["secao_norm"] = df.apply(lambda r: _classificar_codigo(r.get("sku_codigo"), r.get("secao")), axis=1)
     return df, data_ef
 
@@ -1310,22 +1293,12 @@ def calcular_cmv_semana(uid: int, data_ini: str, data_fim: str,
     """
     db = conn()
 
+    precos = PrecosEstoque(db, uid)
+
     def _stock_value(data_contagem):
         """Calcula valor do estoque em uma data de contagem."""
-        rows = db.execute("""
-            SELECT ct.insumo_id, ct.quantidade,
-                   COALESCE(p.cm, 0) AS custo_medio
-            FROM contagens ct
-            LEFT JOIN (
-                SELECT insumo_id,
-                       SUM(valor_total) / NULLIF(SUM(quantidade), 0) AS cm
-                FROM compras
-                WHERE unidade_id=? AND valor_total > 0 AND quantidade > 0
-                GROUP BY insumo_id
-            ) p ON p.insumo_id = ct.insumo_id
-            WHERE ct.unidade_id=? AND ct.data=? AND ct.quantidade > 0
-        """, (uid, uid, data_contagem)).fetchall()
-        return sum(float(r[1]) * float(r[2]) for r in rows)
+        return _valor_estoque(db, uid, data_contagem, precos,
+                              excluir_operacional=EXCLUIR_OPERACIONAL_DO_ESTOQUE)
 
     ei_val = _stock_value(ei_data)
     ef_val = _stock_value(ef_data) if ef_data else 0.0
